@@ -6,6 +6,9 @@
 //
 // Required env vars (set in Netlify site settings, never committed):
 //   RESEND_API_KEY
+// Optional:
+//   TURNSTILE_SECRET_KEY - turns on the Cloudflare Turnstile check. Set it only
+//   after TURNSTILE_SITE_KEY is live in docs/contact/index.html (see README.md).
 
 const { Resend } = require('resend');
 const { getStore } = require('@netlify/blobs');
@@ -18,6 +21,11 @@ const RATE_LIMIT_MAX = 5; // submissions
 const RATE_LIMIT_WINDOW_MS = 60 * 60 * 1000; // per hour, per IP
 const MIN_SUBMIT_MS = 2000; // time-trap: real humans take longer than this to fill the form
 const MAX_MESSAGE_LEN = 5000;
+
+const TURNSTILE_VERIFY_URL = 'https://challenges.cloudflare.com/turnstile/v0/siteverify';
+const TURNSTILE_TIMEOUT_MS = 4000;
+// Same prefix for every reason, so a single Gmail filter catches them all.
+const SPAM_PREFIX = '[Posible spam] ';
 
 // MUST stay in sync with the <option value> list in docs/contact/index.html
 // (and with the categories the app links to, e.g. StoreReviewService's
@@ -43,6 +51,12 @@ exports.handler = async (event) => {
     return json(405, headers, { ok: false, error: 'method_not_allowed' });
   }
 
+  // Browsers always send Origin on a cross-origin POST, and the page is the only
+  // client (the app just links to it), so anything else is a direct call.
+  if (origin !== ALLOWED_ORIGIN) {
+    return json(403, headers, { ok: false, error: 'forbidden_origin' });
+  }
+
   let data;
   try {
     data = JSON.parse(event.body || '{}');
@@ -50,7 +64,7 @@ exports.handler = async (event) => {
     return json(400, headers, { ok: false, error: 'invalid_json' });
   }
 
-  const { category, email, message, website, ts, lang } = data;
+  const { category, email, message, website, ts, lang, turnstileToken } = data;
 
   // Honeypot: a hidden field no real visitor fills in. Pretend success so
   // the bot doesn't learn to look for a different signal.
@@ -83,6 +97,19 @@ exports.handler = async (event) => {
     return json(429, headers, { ok: false, error: 'rate_limited' });
   }
 
+  const human = await verifyTurnstile(turnstileToken, ip);
+  if (human === 'rejected') {
+    return json(403, headers, { ok: false, error: 'verification_failed' });
+  }
+
+  // Doubtful messages are still delivered, only labelled: a wrong guess must
+  // never cost us a real one. They get no confirmation email, because the
+  // address in them is often a third party's.
+  const reasons = [];
+  if (human === 'unverified') reasons.push('sin verificación anti-bots');
+  if (looksLikeSpam(message.trim())) reasons.push('teléfono junto a una app de mensajería');
+  const suspicious = reasons.length > 0;
+
   const resend = new Resend(process.env.RESEND_API_KEY);
   const categoryLabel = CATEGORY_LABELS[category][uiLang];
   const trimmedMessage = message.trim();
@@ -94,32 +121,82 @@ exports.handler = async (event) => {
       from: FROM_ADDRESS,
       to: DEST_EMAIL,
       replyTo: email,
-      subject: `[Chronos contact] ${categoryLabel}`,
-      text: `Category: ${categoryLabel}\nFrom: ${email}\n\n${trimmedMessage}`,
+      subject: `${suspicious ? SPAM_PREFIX : ''}[Chronos contact] ${categoryLabel}`,
+      text:
+        `Category: ${categoryLabel}\nFrom: ${email}\n` +
+        (suspicious ? `Posible spam: ${reasons.join('; ')}\n` : '') +
+        `\n${trimmedMessage}`,
       html:
         `<p><strong>Category:</strong> ${escapeHtml(categoryLabel)}</p>` +
         `<p><strong>From:</strong> ${escapeHtml(email)}</p>` +
+        (suspicious ? `<p><strong>Posible spam:</strong> ${escapeHtml(reasons.join('; '))}</p>` : '') +
         `<p>${escapeHtml(trimmedMessage).replace(/\n/g, '<br>')}</p>`,
     });
 
     // 2. Confirm receipt to the visitor. Reply-To is our own inbox, since
-    // contacto@ is send-only (no mailbox behind it).
-    await resend.emails.send({
-      from: FROM_ADDRESS,
-      to: email,
-      replyTo: DEST_EMAIL,
-      subject:
-        uiLang === 'es' ? 'Hemos recibido tu mensaje — Chronos' : "We've received your message — Chronos",
-      text: confirmationText(uiLang, categoryLabel, trimmedMessage),
-      html: confirmationHtml(uiLang, categoryLabel, trimmedMessage),
-    });
+    // contacto@ is send-only (no mailbox behind it). The message is NOT quoted
+    // back: nobody has proved they own `email`, so quoting it would let a bot
+    // send its own text to anyone, signed by our domain.
+    if (!suspicious) {
+      await resend.emails.send({
+        from: FROM_ADDRESS,
+        to: email,
+        replyTo: DEST_EMAIL,
+        subject:
+          uiLang === 'es' ? 'Hemos recibido tu mensaje — Chronos' : "We've received your message — Chronos",
+        text: confirmationText(uiLang, categoryLabel),
+        html: confirmationHtml(uiLang, categoryLabel),
+      });
+    }
   } catch (err) {
     console.error('resend_error', err);
     return json(502, headers, { ok: false, error: 'send_failed' });
   }
 
-  return json(200, headers, { ok: true });
+  return json(200, headers, { ok: true, confirmation: !suspicious });
 };
+
+// 'off'        - not configured: behave as if the check did not exist.
+// 'human'      - Cloudflare vouches for the visitor.
+// 'rejected'   - Cloudflare says the token is forged, expired or reused.
+// 'unverified' - no answer: no token, or Cloudflare unreachable. NOT a rejection:
+//                Spanish ISPs block Cloudflare IPs during LaLiga matches (see
+//                README.md), so real visitors do arrive here without a token.
+async function verifyTurnstile(token, ip) {
+  const secret = process.env.TURNSTILE_SECRET_KEY;
+  if (!secret) return 'off';
+  if (typeof token !== 'string' || !token || token.length > 2048) return 'unverified';
+  try {
+    const body = { secret, response: token };
+    if (ip !== 'unknown') body.remoteip = ip;
+    const res = await fetch(TURNSTILE_VERIFY_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(TURNSTILE_TIMEOUT_MS),
+    });
+    const result = await res.json();
+    if (result.success) return 'human';
+    const codes = result['error-codes'] || [];
+    console.warn('turnstile_failed', codes.join(','));
+    // Any other code (a wrong secret, an outage) is our problem, not theirs.
+    return codes.some((c) => c === 'invalid-input-response' || c === 'timeout-or-duplicate')
+      ? 'rejected'
+      : 'unverified';
+  } catch (err) {
+    console.error('turnstile_error', err);
+    return 'unverified';
+  }
+}
+
+// The spam this form gets is "write to me on WhatsApp/MAX +7…": a phone number
+// AND a messaging app. Neither alone counts - "the alarm doesn't ring while I'm
+// on WhatsApp" is a perfectly good bug report.
+function looksLikeSpam(message) {
+  const phone = /(?:\+|\b00)\d(?:[\s().-]*\d){7,14}/.test(message);
+  const messenger = /whats\s?app|telegram|viber|\bMAX\b|wa\.me|t\.me\//i.test(message);
+  return phone && messenger;
+}
 
 async function checkRateLimit(ip) {
   try {
@@ -173,16 +250,12 @@ function escapeHtml(str) {
   ));
 }
 
-function confirmationText(lang, categoryLabel, message) {
+function confirmationText(lang, categoryLabel) {
   return lang === 'es'
-    ? `Hemos recibido tu mensaje (${categoryLabel}) y te responderemos lo antes posible.\n\nTu mensaje:\n${message}`
-    : `We've received your message (${categoryLabel}) and will get back to you as soon as possible.\n\nYour message:\n${message}`;
+    ? `Hemos recibido tu mensaje (${categoryLabel}) y te responderemos lo antes posible.`
+    : `We've received your message (${categoryLabel}) and will get back to you as soon as possible.`;
 }
 
-function confirmationHtml(lang, categoryLabel, message) {
-  const intro =
-    lang === 'es'
-      ? `Hemos recibido tu mensaje (<strong>${escapeHtml(categoryLabel)}</strong>) y te responderemos lo antes posible.`
-      : `We've received your message (<strong>${escapeHtml(categoryLabel)}</strong>) and will get back to you as soon as possible.`;
-  return `<p>${intro}</p><p>${escapeHtml(message).replace(/\n/g, '<br>')}</p>`;
+function confirmationHtml(lang, categoryLabel) {
+  return `<p>${escapeHtml(confirmationText(lang, categoryLabel))}</p>`;
 }
