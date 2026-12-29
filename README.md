@@ -254,8 +254,9 @@ still got through, so the bot runs the page's own JS. What the function does:
 - **Never quotes the message in the confirmation email**: the address is
   unproven, so quoting would let bots mail their text to anyone from our domain.
 
-**Turning on the captcha (Cloudflare Turnstile, free).** It is off while
-`TURNSTILE_SITE_KEY` is empty. In this order:
+**The captcha (Cloudflare Turnstile, free)** is on since 2026-12-29. To turn it
+off, remove `TURNSTILE_SECRET_KEY` in Netlify and redeploy, then empty
+`TURNSTILE_SITE_KEY`. To set it up again, in this order:
 
 1. Name Cloudflare in the privacy policy (`chronos-legal`), contact form section.
 2. In the Cloudflare dashboard, *Turnstile* → *Add widget*, mode *Managed*,
