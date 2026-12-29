@@ -266,11 +266,11 @@ off, remove `TURNSTILE_SECRET_KEY` in Netlify and redeploy, then empty
    `docs/contact/index.html`, push, and wait ~10 min for the page cache.
 4. Put the **secret key** in Netlify as `TURNSTILE_SECRET_KEY` and redeploy. Never
    commit it. Doing this before step 3 labels every message as possible spam.
-5. Check that it took. Netlify can reuse an unchanged function from an earlier
-   deploy, and on 2026-12-29 the new secret did not reach it. From the console of
-   the contact page, POST a valid message with `turnstileToken: 'x'`: the answer
-   must be `verification_failed`. If it is `ok`, the secret is not being used
-   (and the message was sent); redeploy with a change in the function.
+5. Check that it took. From the console of the contact page, POST a valid
+   message with `turnstileToken: 'x'`: the answer must be `verification_failed`.
+   If it is `ok`, the function is not using the secret (and the message was
+   sent). First check that the variable is in the **`chronos-contact`** project:
+   on 2026-12-29 it had been saved in another project of the same Netlify team.
 
 Cloudflare being unreachable never blocks a message (LaLiga blocks, see Hosting):
 it arrives labelled. Only a token Cloudflare calls forged, expired or reused is
