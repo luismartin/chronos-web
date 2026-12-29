@@ -224,6 +224,9 @@
         <input type="text" id="website" name="website" tabindex="-1" autocomplete="off">
       </div>
 
+      <!-- Cloudflare Turnstile goes here once TURNSTILE_SITE_KEY is set. -->
+      <div class="field" id="turnstile-box" hidden></div>
+
       <button type="submit" id="submit-btn">
         <span data-key="contact.submit" data-l="en">Send message</span>
         <span data-key="contact.submit" data-l="es">Enviar mensaje</span><span data-key="contact.submit" data-l="fr">Envoyer le message</span><span data-key="contact.submit" data-l="de">Nachricht senden</span><span data-key="contact.submit" data-l="pt">Enviar mensagem</span><span data-key="contact.submit" data-l="it">Invia messaggio</span><span data-key="contact.submit" data-l="zh">发送消息</span><span data-key="contact.submit" data-l="ja">メッセージを送信</span><span data-key="contact.submit" data-l="ko">메시지 보내기</span><span data-key="contact.submit" data-l="nl">Bericht versturen</span><span data-key="contact.submit" data-l="id">Kirim pesan</span><span data-key="contact.submit" data-l="el">Αποστολή μηνύματος</span><span data-key="contact.submit" data-l="fil">Ipadala ang mensahe</span><span data-key="contact.submit" data-l="sv">Skicka meddelande</span><span data-key="contact.submit" data-l="da">Send besked</span><span data-key="contact.submit" data-l="nb">Send melding</span><span data-key="contact.submit" data-l="fi">Lähetä viesti</span><span data-key="contact.submit" data-l="pl">Wyślij wiadomość</span><span data-key="contact.submit" data-l="cs">Odeslat zprávu</span><span data-key="contact.submit" data-l="hu">Üzenet küldése</span><span data-key="contact.submit" data-l="tr">Mesajı gönder</span><span data-key="contact.submit" data-l="ru">Отправить сообщение</span><span data-key="contact.submit" data-l="uk">Надіслати повідомлення</span><span data-key="contact.submit" data-l="hi">मैसेज भेजो</span><span data-key="contact.submit" data-l="th">ส่งข้อความ</span><span data-key="contact.submit" data-l="ar">إرسال الرسالة</span><span data-key="contact.submit" data-l="fa">ارسال پیام</span><span data-key="contact.submit" data-l="ur">پیغام بھیجیں</span><span data-key="contact.submit" data-l="ca">Envia el missatge</span><span data-key="contact.submit" data-l="ms">Hantar mesej</span><span data-key="contact.submit" data-l="ro">Trimite mesajul</span><span data-key="contact.submit" data-l="vi">Gửi tin nhắn</span><span data-key="contact.submit" data-l="he">שליחת ההודעה</span><span data-key="contact.submit" data-l="bn">বার্তা পাঠান</span>
@@ -241,6 +244,10 @@
 
 <script>
   var FUNCTION_URL = 'https://chronos-contact.netlify.app/.netlify/functions/contact';
+
+  // Public key of the Cloudflare Turnstile widget. Empty = no captcha, and
+  // nothing is requested from Cloudflare. How to turn it on: README.md.
+  var TURNSTILE_SITE_KEY = '';
 
   var CHRONOS_LANGS = ['en', 'es', 'fr', 'de', 'pt', 'it', 'zh', 'ja', 'ko', 'nl', 'id', 'el',
     'fil', 'sv', 'da', 'nb', 'fi', 'pl', 'cs', 'hu', 'tr', 'ru', 'uk', 'hi', 'th', 'ar', 'fa',
@@ -412,6 +419,11 @@
       en: 'Your message is empty or too long (5,000 characters maximum).',
       es: 'Tu mensaje está vacío o es demasiado largo (5.000 caracteres como máximo).'
     },
+    verification_failed: {
+      en: "We couldn't check that you're not a bot. Wait a few seconds and press Send again.",
+      es: 'No hemos podido comprobar que no eres un bot. Espera unos segundos y vuelve a pulsar Enviar.'
+    },
+    forbidden_origin: CONFIG_ERROR,
     invalid_category: CONFIG_ERROR,
     invalid_json: CONFIG_ERROR,
     method_not_allowed: CONFIG_ERROR
@@ -425,6 +437,33 @@
   function showStatus(kind, textObj) {
     statusEl.className = 'status show ' + kind;
     statusEl.textContent = localizedText(textObj);
+  }
+
+  // The captcha never has the last word here: if Cloudflare does not load
+  // (Spanish ISPs block it during LaLiga matches) the form still sends, and the
+  // function labels the message instead of losing it.
+  var turnstileId = null;
+  var turnstileAsked = false;
+  function turnstileToken() {
+    return (turnstileId !== null && window.turnstile.getResponse(turnstileId)) || '';
+  }
+  function resetTurnstile() {
+    if (turnstileId !== null) window.turnstile.reset(turnstileId);
+  }
+  if (TURNSTILE_SITE_KEY) {
+    window.onTurnstileLoad = function () {
+      var box = document.getElementById('turnstile-box');
+      box.hidden = false;
+      turnstileId = window.turnstile.render(box, {
+        sitekey: TURNSTILE_SITE_KEY,
+        language: 'auto'
+      });
+      if (turnstileId === undefined) turnstileId = null;
+    };
+    var turnstileScript = document.createElement('script');
+    turnstileScript.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit&onload=onTurnstileLoad';
+    turnstileScript.async = true;
+    document.head.appendChild(turnstileScript);
   }
 
   form.addEventListener('submit', function (e) {
@@ -445,6 +484,15 @@
     }
     mismatchError.classList.remove('show');
 
+    // Ask once for the check to be completed; the second press sends anyway, so
+    // a widget that hangs cannot trap a real visitor.
+    var token = turnstileToken();
+    if (turnstileId !== null && !token && !turnstileAsked) {
+      turnstileAsked = true;
+      showStatus('error', ERROR_MESSAGES.verification_failed);
+      return;
+    }
+
     submitBtn.disabled = true;
     statusEl.className = 'status';
 
@@ -454,6 +502,7 @@
       message: document.getElementById('message').value.trim(),
       website: document.getElementById('website').value, // honeypot
       ts: formLoadedAt,
+      turnstileToken: token,
       lang: document.documentElement.lang
     };
 
@@ -465,11 +514,18 @@
       .then(function (res) { return res.json().then(function (data) { return { ok: res.ok, data: data }; }); })
       .then(function (result) {
         if (result.ok && result.data && result.data.ok) {
-          showStatus('success', {
+          // Messages the function finds doubtful get no confirmation email, so
+          // do not promise one.
+          showStatus('success', result.data.confirmation === false ? {
+            en: "Thanks — we've received your message.",
+            es: 'Gracias — hemos recibido tu mensaje.'
+          } : {
             en: "Thanks — we've received your message and sent a confirmation to your email.",
             es: 'Gracias — hemos recibido tu mensaje y enviado una confirmación a tu email.'
           });
           form.reset();
+          resetTurnstile();
+          turnstileAsked = false;
           formLoadedAt = Date.now();
           updateCharCounter();
           updateDeletionWarning();
@@ -481,6 +537,7 @@
             console.error('contact_error', code);
           }
           showStatus('error', ERROR_MESSAGES[code] || GENERIC_ERROR);
+          resetTurnstile(); // a token is good for one attempt only
           submitBtn.disabled = false;
         }
       })
@@ -489,6 +546,7 @@
         // the browser's patience). Nothing to distinguish, so say the generic
         // thing - but say it from the one place that owns the wording.
         showStatus('error', GENERIC_ERROR);
+        resetTurnstile();
         submitBtn.disabled = false;
       });
   });

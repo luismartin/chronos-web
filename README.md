@@ -235,11 +235,40 @@ category is validated before email, so `invalid_email` back means the category
 was accepted and `invalid_category` means it was not.
 
 ```
-curl -s -X POST https://chronos-contact.netlify.app/.netlify/functions/contact   -H 'Content-Type: application/json'   -d '{"category":"feedback","email":"x","message":"probe","ts":1,"lang":"es"}'
+curl -s -X POST https://chronos-contact.netlify.app/.netlify/functions/contact   -H 'Origin: https://chronosintelligentalarm.com' -H 'Content-Type: application/json'   -d '{"category":"feedback","email":"x","message":"probe","ts":1,"lang":"es"}'
 ```
 
 (`ts` must be at least 2 s in the past - the form's bot time-trap silently
-answers `{"ok":true}` to anything faster.)
+answers `{"ok":true}` to anything faster. Without the `Origin` header the
+answer is `forbidden_origin`.)
+
+### Spam
+
+The honeypot and the time-trap were already there in December 2026 when spam
+still got through, so the bot runs the page's own JS. What the function does:
+
+- **Drops** nothing a person could have written. Only the honeypot, the
+  time-trap and a wrong `Origin` stop a message without telling us.
+- **Labels** doubtful messages `[Posible spam]` in the subject (a phone number
+  next to a messaging app, or no captcha answer) and sends them no confirmation.
+- **Never quotes the message in the confirmation email**: the address is
+  unproven, so quoting would let bots mail their text to anyone from our domain.
+
+**Turning on the captcha (Cloudflare Turnstile, free).** It is off while
+`TURNSTILE_SITE_KEY` is empty. In this order:
+
+1. Name Cloudflare in the privacy policy (`chronos-legal`), contact form section.
+2. In the Cloudflare dashboard, *Turnstile* → *Add widget*, mode *Managed*,
+   hostname `chronosintelligentalarm.com`. The site does not need to be proxied
+   through Cloudflare.
+3. Put the **site key** (public) in `TURNSTILE_SITE_KEY` in
+   `docs/contact/index.html`, push, and wait ~10 min for the page cache.
+4. Put the **secret key** in Netlify as `TURNSTILE_SECRET_KEY` and redeploy. Never
+   commit it. Doing this before step 3 labels every message as possible spam.
+
+Cloudflare being unreachable never blocks a message (LaLiga blocks, see Hosting):
+it arrives labelled. Only a token Cloudflare calls forged, expired or reused is
+refused, and the page asks the visitor to try again.
 
 ## Related
 
