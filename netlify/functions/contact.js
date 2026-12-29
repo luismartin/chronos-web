@@ -117,7 +117,7 @@ exports.handler = async (event) => {
   try {
     // 1. Notify us. Reply-To is the visitor's address so replying in Gmail
     // goes straight to them.
-    await resend.emails.send({
+    await sendEmail(resend, {
       from: FROM_ADDRESS,
       to: DEST_EMAIL,
       replyTo: email,
@@ -132,13 +132,19 @@ exports.handler = async (event) => {
         (suspicious ? `<p><strong>Posible spam:</strong> ${escapeHtml(reasons.join('; '))}</p>` : '') +
         `<p>${escapeHtml(trimmedMessage).replace(/\n/g, '<br>')}</p>`,
     });
+  } catch (err) {
+    console.error('resend_error', err);
+    return json(502, headers, { ok: false, error: 'send_failed' });
+  }
 
-    // 2. Confirm receipt to the visitor. Reply-To is our own inbox, since
-    // contacto@ is send-only (no mailbox behind it). The message is NOT quoted
-    // back: nobody has proved they own `email`, so quoting it would let a bot
-    // send its own text to anyone, signed by our domain.
-    if (!suspicious) {
-      await resend.emails.send({
+  // 2. Confirm receipt to the visitor. Reply-To is our own inbox, since
+  // contacto@ is send-only (no mailbox behind it). The message is NOT quoted
+  // back: nobody has proved they own `email`, so quoting it would let a bot
+  // send its own text to anyone, signed by our domain.
+  let confirmation = false;
+  if (!suspicious) {
+    try {
+      await sendEmail(resend, {
         from: FROM_ADDRESS,
         to: email,
         replyTo: DEST_EMAIL,
@@ -147,14 +153,22 @@ exports.handler = async (event) => {
         text: confirmationText(uiLang, categoryLabel),
         html: confirmationHtml(uiLang, categoryLabel),
       });
+      confirmation = true;
+    } catch (err) {
+      // We already have the message: an error here would only make them resend it.
+      console.error('confirmation_error', err);
     }
-  } catch (err) {
-    console.error('resend_error', err);
-    return json(502, headers, { ok: false, error: 'send_failed' });
   }
 
-  return json(200, headers, { ok: true, confirmation: !suspicious });
+  return json(200, headers, { ok: true, confirmation });
 };
+
+// Resend's SDK does not throw when the API refuses an email: it returns
+// `{ error }`. Ignoring it told visitors "received" about messages we never got.
+async function sendEmail(resend, message) {
+  const { error } = await resend.emails.send(message);
+  if (error) throw new Error(`${error.name}: ${error.message}`);
+}
 
 // 'off'        - not configured: behave as if the check did not exist.
 // 'human'      - Cloudflare vouches for the visitor.
