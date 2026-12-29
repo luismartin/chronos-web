@@ -5,10 +5,15 @@ const Module = require('module');
 const path = require('path');
 
 let sent = [];
+let refuse = () => false; // which emails Resend refuses
 const realLoad = Module._load;
 Module._load = function (id, ...rest) {
   if (id === 'resend') {
-    return { Resend: class { constructor() { this.emails = { send: async (m) => { sent.push(m); } }; } } };
+    return { Resend: class { constructor() { this.emails = { send: async (m) => {
+      if (refuse(m)) return { data: null, error: { name: 'x', message: 'refused' } };
+      sent.push(m);
+      return { data: { id: '1' }, error: null };
+    } }; } } };
   }
   if (id === '@netlify/blobs') return { getStore: () => ({ get: async () => null, setJSON: async () => {} }) };
   return realLoad.call(this, id, ...rest);
@@ -67,6 +72,15 @@ const normal = () => sent.length === 2 && sent[0].subject.startsWith('[Chronos c
   }
   await post({ website: 'x' });
   check(sent.length === 0, 'the honeypot still works');
+
+  refuse = () => true;
+  r = await post();
+  check(r.status === 502 && r.error === 'send_failed', 'Resend refusing our copy is reported as a failure');
+  refuse = (m) => m.to === 'ana@example.com';
+  r = await post();
+  check(r.ok && r.confirmation === false && sent.length === 1,
+    'Resend refusing only the confirmation still counts as received');
+  refuse = () => false;
 
   const on = { secret: true };
   await post({ turnstileToken: 't' }, { ...on, cloudflare: { success: true } });
